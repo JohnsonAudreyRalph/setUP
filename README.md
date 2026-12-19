@@ -155,3 +155,72 @@ ps aux --sort=-%mem | head -n 15
 echo "========== CPU PROCESSES =========="
 ps aux --sort=-%cpu | head -n 15
 ```
+
+## Thực hiện cài đặt postreSQL
+Cài PostgreSQL và các tiện ích cần thiết:
+```
+sudo apt install postgresql postgresql-contrib -y
+```
+Quá trình này sẽ cài đặt:
+- PostgreSQL Database Server.
+- PostgreSQL Client.
+- Các tiện ích mở rộng và công cụ quản trị.
+Sau khi cài đặt xong, chạy:
+```
+sudo systemctl enable postgresql
+```
+```
+sudo systemctl start postgresql
+```
+Kiểm tra trạng thái:
+```sudo systemctl status postgresql```
+
+Kiểm tra phiên bản: ```psql --version```
+
+Kiểm tra postreSQL: Chạy lệnh ```pg_lsclusters```
+
+Kết quả mong muốn có dạng:
+```
+Ver  Cluster  Port  Status  Owner     Data directory
+17   main     5432  online  postgres  /var/lib/postgresql/17/main
+```
+Đăng nhập PostgreSQL:
+Ubuntu mặc định tạo tài khoản hệ thống *postgres*.
+Đăng nhập bằng: ```sudo -u postgres psql```
+Nếu thành công, kết quả nhận được sẽ có dạng:
+```
+postgres=#
+```
+Một số lệnh quản trị cơ bản:
+```
+-- Kiểm tra phiên bản
+SELECT version();
+-- Liệt kê database
+\l
+-- Liệt kê user
+\du
+-- Thoát
+\q
+```
+**Tạo tài khoản và database riêng**
+Trong giao diện PostgreSQL, thực hiện:
+```
+CREATE USER ai_admin WITH PASSWORD 'ThayMatKhauManhTaiDay';
+CREATE DATABASE ai_platform OWNER ai_admin;
+```
+Kiểm tra: ```\l```
+
+Thoát: ```\q```
+
+Thử kết nối bằng tài khoản mới: ```psql -h 127.0.0.1 -U ai_admin -d ai_platform```
+
+Nhập mật khẩu đã thiết lập.
+
+**Kiểm tra cổng PostgreSQL**
+
+Mặc định PostgreSQL sử dụng cổng *TCP 5432*.
+Kiểm tra:
+```
+sudo ss -lntp | grep 5432
+```
+Mặc định, PostgreSQL thường chỉ lắng nghe trên localhost. Đây là cấu hình an toàn khi mới cài đặt.
