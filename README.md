@@ -224,3 +224,100 @@ Kiểm tra:
 sudo ss -lntp | grep 5432
 ```
 Mặc định, PostgreSQL thường chỉ lắng nghe trên localhost. Đây là cấu hình an toàn khi mới cài đặt.
+
+
+
+---
+## Cài đặt Docker cho hệ điều hành
+Phương hướng đang muốn sử dụng là sử dụng một máy chủ Docker dùng chung (Docker Server), trong đó mỗi người truy cập sẽ được cấp một tài khoản và quyền truy cập riêng.
+
+**Điểm quan trọng** ở đây là phân biệt hai loại phân quyền:
+- Phân biệt quyền Docker: Ai được phép quản lý container, khởi chạy, dừng, xóa hoặc triển khai ứng dụng.
+- Phân quyền dữ liệu: Ai được đọc, ghi, chỉnh sửa hoặc toàn quyền đối với thư mục, tệp tin và dữ liệu được lưu trữ.
+### Cách thức cài đặt
+Sử dụng phiên bản Docker sẽ là Docker Engine chính thức từ Docker Repository, không sử dụng bản Docker Desktop.
+Bước 1: Kiểm tra hệ điều hành
+```
+cat /etc/os-release
+uname -m
+```
+Kiểm tra phiên bản Ubuntu và kiến trúc CPU.
+Bước 2: Gỡ các phiên bản Docker xung đột (nếu có)
+```
+sudo apt remove -y docker.io docker-doc docker-compose podman-docker containerd runc
+```
+Lệnh này không xóa dữ liệu trong ```/var/lib/docker```, nhưng không nên thực hiện nếu máy đang có Docker cũ chứa dữ liệu quan trọng mà chưa sao lưu.
+Bước 3: Cài đặt các gói cần thiết
+```
+sudo apt update
+
+sudo apt install -y ca-certificates curl
+```
+Bước 4: Thêm khóa xác thực Docker
+```
+sudo install -m 0755 -d /etc/apt/keyrings
+
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+-o /etc/apt/keyrings/docker.asc
+
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+```
+Bước 5: Thêm Docker Repository
+```
+echo \
+"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
+$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" | \
+sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+```
+Bước 6: Cài đặt Docker
+```
+sudo apt update
+
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+```
+Bước 7: Khởi động Docker và kiểm tra
+```
+sudo systemctl enable docker
+sudo systemctl start docker
+
+sudo systemctl status docker
+```
+Kiểm tra phiên bản:
+```
+docker --version
+docker compose version
+```
+Chạy container thử nghiệm:
+```
+sudo docker run hello-world
+```
+Kết quả mong đợi: Xuất hiện thông báo
+```
+Hello from Docker!
+This message shows that your installation appears to be working correctly.
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
