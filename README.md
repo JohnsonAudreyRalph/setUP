@@ -615,13 +615,283 @@ Kết quả cần có:
 
 ![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/df921ce7b924934000de.png)
 
+Tiếp theo đó, quay về quyền ```root```, nhấn tổ hợp ```Ctrl + ]``` ba lần liên tiếp trong vòng một giây để thoát.
+
+Cài gói Rootless Extras:
+```
+apt install -y docker-ce-rootless-extras
+apt install docker-ce-rootless-extras
+```
+Không chạy ```apt autoremove```.
+
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/a2714e7aced66f939600.png)
+
+Sau khi cài đặt, kiểm tra:
+```
+echo "===== ROOTLESS SETUP TOOL ====="
+ls -l /usr/bin/dockerd-rootless-setuptool.sh
+
+echo "===== ROOTLESS DAEMON ====="
+ls -l /usr/bin/dockerd-rootless.sh
+
+echo "===== ROOTLESSKIT ====="
+rootlesskit --version
+
+echo "===== DOCKER SYSTEM SERVICE ====="
+systemctl is-active docker
+
+echo "===== DOCKER PACKAGES ====="
+dpkg -l | grep -E 'docker-ce|rootlesskit|containerd'
+```
+Kết quả mong muốn:
+- Hai file dockerd-rootless-setuptool.sh và dockerd-rootless.sh tồn tại.
+- RootlessKit hoạt động.
+- Docker hệ thống vẫn active.
+- docker-ce vẫn được cài.
+
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/9c4ccbf7c79b542d135c.png)
+
+__Bước tiếp theo – Cài Docker Rootless cho developer01__
+
+_1. Mở lại phiên developer01_
+
+Tại root@PSQ:~#, chạy:
+```
+machinectl shell developer01@
+```
+_2. Xác nhận tài khoản_
+```
+whoami
+echo "$XDG_RUNTIME_DIR"
+```
+_3. Tiến hành cài đặt_
+```
+/usr/bin/dockerd-rootless-setuptool.sh install --force
+```
+Lệnh này cài Docker daemon riêng cho developer01, không thay thế Docker hệ thống.
+
+Kiểm tra kết quả: Nếu cài đặt thành công, chạy:
+```
+echo "===== ROOTLESS SERVICE ====="
+systemctl --user status docker --no-pager
+
+echo "===== DOCKER CONTEXT ====="
+docker context ls
+
+echo "===== ROOTLESS SOCKET ====="
+ls -l /run/user/1005/docker.sock
+
+echo "===== DOCKER INFO ====="
+docker info --format 'Name={{.Name}} Root={{.DockerRootDir}} Security={{json .SecurityOptions}}'
+```
+__Lưu ý__: Chưa thêm developer01 vào nhóm docker, không dừng Docker hệ thống và không sửa /var/run/docker.sock.
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/2532774d90c8322e238c.png)
+
+Bước tiếp theo, kiểm tra Docker riêng của developer01
+
+Tại tài khoản của developer01, chạy:
+```
+echo "===== USER ====="
+whoami
+id
+
+echo "===== DOCKER CONTEXT ====="
+docker context ls
+docker context show
+
+echo "===== DOCKER SOCKET ====="
+ls -l /run/user/1005/docker.sock
+
+echo "===== DOCKER INFO ====="
+docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
+
+echo "===== CONTAINERS ====="
+docker ps -a
+
+echo "===== ROOTLESS SERVICE ====="
+systemctl --user is-active docker
+```
+Kết quả mong đợi:
+- whoami là developer01.
+- Context hiện tại là rootless.
+- Docker socket là /run/user/1005/docker.sock.
+- DockerRootDir nằm trong thư mục riêng của developer01, thường là /home/developer01/.local/share/docker.
+- SecurityOptions có name=rootless.
+- Dịch vụ trả về active.
+
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/930974bbfbc1d9ea452c.png)
+
+2. Kiểm tra Docker hệ thống vẫn hoạt động
+
+Thoát khỏi tài khoản developer: ```exit```
+Tại tài khoản ```root```, chạy:
+```
+echo "===== SYSTEM DOCKER SERVICE ====="
+systemctl is-active docker
+
+echo "===== SYSTEM DOCKER INFO ====="
+docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
+
+echo "===== SYSTEM CONTAINERS ====="
+docker ps -a
+
+echo "===== DEVELOPER LINGER ====="
+loginctl show-user developer01 -p Linger
+```
+Docker hệ thống phải tiếp tục hoạt động độc lập; container hello-world cũ vẫn thuộc Docker hệ thống, không xuất hiện trong danh sách container của Docker Rootless nếu hai daemon đã được phân tách đúng.
+
+__Lưu ý__: Chưa chạy lệnh xóa container, volume hoặc thay đổi Docker socket.
+
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/c34564f097ee2cd4f150.png)
+
+Bước tiếp theo: kiểm tra quyền của developer01
+
+Tại root, chạy chương trình:
+```
+machinectl shell developer01@
+```
+Sau đó chạy
+```
+echo "===== DOCKER CONTEXT ====="
+docker context show
+
+echo "===== DOCKER INFO ====="
+docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
+
+echo "===== DEVELOPER CONTAINERS ====="
+docker ps -a
+
+echo "===== ROOTLESS SERVICE ====="
+systemctl --user is-active docker
+```
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/9521dafd3854191d38aa.png)
+Kết quả quan trọng cần thấy:
+- Context: rootless.
+- Docker root: /home/developer01/.local/share/docker.
+- Security options có name=rootless.
+- Service: active.
+
+Sau khi xác nhận, chúng ta sẽ thử tạo một container riêng cho developer01, kiểm tra nó không xuất hiện trong Docker hệ thống, rồi mới hoàn thiện phân quyền admin01, editor01 và viewer01.
+
+Thử nghiệm tạo container riêng cho developer01
+
+Đang ở tài khoản developer01, chạy:
+```
+echo "===== CREATE DEVELOPER CONTAINER ====="
+docker run -d \
+  --name developer-test \
+  --restart unless-stopped \
+  alpine:3.22 \
+  sleep infinity
+
+echo "===== VERIFY DEVELOPER CONTAINER ====="
+docker ps -a
+```
+Kết quả mong đợi: xuất hiện container developer-test với trạng thái Up.
+
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/f94ce95eda7b60395834.png)
+
+3. Kiểm tra container không xuất hiện trong Docker hệ thống
+
+Thoát về root: ```exit```
+
+Chạy:
+```
+echo "===== SYSTEM DOCKER CONTAINERS ====="
+docker ps -a
+```
+![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/a77dc674db70d0f86eae.png)
+
+Kết quả mong đợi: Docker hệ thống vẫn chỉ có container zealous_haibt, không có developer-test.
 
 
 
+## 4.Xây dựng hệ thống Multi-user Rootless Docker
+Điểm quan trọng nhất là: mỗi user có một Docker daemon riêng, nhưng không được mặc định cấp quyền truy cập trực tiếp vào Docker socket nếu muốn Root kiểm soát họ được làm gì. Chúng ta sẽ xây dựng một lớp quản lý trung gian do root kiểm soát. Người dùng vẫn thao tác bằng lệnh trong Terminal, nhưng lệnh được kiểm tra quyền trước khi chuyển đến Docker daemon tương ứng.
+
+### 4.1. Cơ chế phân quyền
+Trong cơ chế này sẽ có 4 vai trò. Root có thể gán vai trò riêng cho từng tài khoản trên Docker của tài khoản đó.
+
+| Thao tác | Viewer | Editor | Operator | Admin |
+| :--- | :--- | :--- | :--- | :--- |
+| Xem container, image | ✓ | ✓ | ✓ | ✓ |
+| Xem log | ✓ | ✓ | ✓ | ✓ |
+| Tạo container | - | ✓ | ✓ | ✓ |
+| Sửa cấu hình qua thao tác được cho phép | - | ✓ | ✓ | ✓ |
+| Start / Stop / Restart | - | ✓ | ✓ | ✓ |
+| Pull image | - | ✓ | ✓ | ✓ |
+| Xóa container | - | - | ✓ | ✓ |
+| Xóa image | - | - | ✓ | ✓ |
+| Quản lý volume/network | - | - | ✓ | ✓ |
+| Cấu hình daemon | - | - | - | ✓ |
+
+### 4.2. Cách người dùng thao tác
+Nguyên tắc khi thực hiện:
+1. Không thêm developer01, editor01 hoặc viewer01 vào nhóm docker hệ thống.
+2. Không cho người dùng thông thường truy cập socket của Docker người khác.
+3. Root là tài khoản duy nhất có quyền quản trị toàn bộ các Docker daemon.
+4. Mỗi Docker daemon có thư mục dữ liệu riêng.
+5. Mọi thao tác quản trị thông qua CLI phải được xác thực và ghi nhật ký.
+6. Không sử dụng sudo tùy ý cho các lệnh Docker của người dùng.
 
 
+__Bước 1:__ Kiểm tra máy chủ
+Trước khi thay đổi cấu hình, chúng ta cần kiểm kê tài khoản và Docker hiện tại. Giai đoạn này chỉ đọc thông tin, không thay đổi hệ thống.
+```
+echo "========== 1. OPERATING SYSTEM =========="
+cat /etc/os-release | grep -E '^(PRETTY_NAME|VERSION_CODENAME)='
 
+echo
+echo "========== 2. USER ACCOUNTS =========="
+for u in root admin01 developer01 editor01 viewer01; do
+    echo "----- $u -----"
+    id "$u" 2>&1
+done
 
+echo
+echo "========== 3. USER GROUPS =========="
+getent group admins
+getent group developers
+getent group editors
+getent group viewers
+getent group docker
+
+echo
+echo "========== 4. SUBUID =========="
+cat /etc/subuid
+
+echo
+echo "========== 5. SUBGID =========="
+cat /etc/subgid
+
+echo
+echo "========== 6. ROOTLESS DOCKER SERVICES =========="
+for u in admin01 developer01 editor01 viewer01; do
+    uid=$(id -u "$u" 2>/dev/null) || continue
+    echo "----- $u (UID=$uid) -----"
+    loginctl show-user "$u" -p Linger 2>/dev/null
+    if [ -S "/run/user/$uid/docker.sock" ]; then
+        echo "Docker socket: EXISTS"
+    else
+        echo "Docker socket: NOT FOUND"
+    fi
+done
+
+echo
+echo "========== 7. SYSTEM DOCKER =========="
+systemctl is-active docker
+docker context show
+docker ps -a
+
+echo
+echo "========== 8. ROOTLESS DEVELOPER DOCKER =========="
+machinectl shell developer01@ /bin/bash -lc \
+'docker context show; docker info --format "Root={{.DockerRootDir}} Security={{json .SecurityOptions}}"; docker ps -a'
+
+echo
+echo "========== 9. DOCKER SOCKET PERMISSION =========="
+ls -l /var/run/docker.sock
+```
 
 
 
