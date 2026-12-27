@@ -501,399 +501,723 @@ echo "========== BACKUPS =========="
 getfacl /data/backups
 ```
 
-### 4. Kiểm soát quyền quản lý Docker
-__Mục tiêu__ là: mỗi người chỉ quản lý được container thuộc phạm vi của mình, không thể tùy tiện can thiệp vào container hoặc dữ liệu của người khác.
+## 4.Xây dựng hệ thống Multi-user Rootless Docker
+Bản thân __Docker mặc định không có cơ chế phân quyền chi tiết theo từng Project__ giống như hệ thống phân quyền trên Windows hoặc Linux. Vì vậy mô hình xây dựng được đề xuất sẽ là xây dựng một máy chủ Docker có cơ chế quản lý tài khoản và phân quyền riêng biệt, tuân thủ theo nguyên tắc:
+1. Mỗi người dùng chỉ được truy cập Project của mình.
+2. Người dùng chỉ có quyền đọc sẽ không thể chỉnh sửa, xóa hoặc khởi chạy lệnh ghi dữ liệu vào Project.
+3. Khi được cấp phép, người dùng mới có quyền được phép đọc, ghi và chỉnh sửa dữ liệu trong Project được cấp phép.
+4. Người dùng được cấp quyền quản trị 1 Projetc sẽ được toàn quyền quản lý Project đó.
+5. Người dùng được cấp quyền xem nhiều Project có thể xem các Project được chỉ định nhưng không thể truy cập những Project còn lại.
+6. Quản trị viên hệ thống có thể quản lý toàn bộ tài khoản và Project.
 
-Mô hình thực hiện:
-| Tài khoản | Quyền quản lý Docker |
+__Mô hình sử dụng__:
+- Quản trị viên hệ thống cài đặt và quản lý Docker Engine.
+- Mỗi người dùng có một tài khoản Ubuntu riêng.
+- Mỗi Project có một thư mục riêng.
+- Mỗi Project được gắn với một tài khoản hoặc nhóm quản lý riêng.
+- Người dùng không được truy cập trực tiếp Docker socket dùng chung.
+- Nếu cần người dùng tự quản lý Container, triển khai Docker Rootless riêng cho từng người dùng hoặc một lớp quản lý trung gian có kiểm tra quyền.
+
+### 4.1. Cài đặt Docker
+__Bước 1__: Cập nhật Ubuntu
+```
+sudo apt update
+sudo apt upgrade -y
+```
+__Bước 2__: Cài đặt các gói cần thiết
+```
+sudo apt install -y \
+    ca-certificates \
+    curl \
+    gnupg \
+    lsb-release \
+    apt-transport-https
+```
+Kiểm tra:
+```
+curl --version
+gpg --version
+```
+![Kết quả sau khi cài đặt](https://i.imageupload.app/8d7f5e9fdb53bf856d4c.png)
+
+__Bước 3__: Tạo thư mục chứa khóa GPG
+```
+sudo install -m 0755 -d /etc/apt/keyrings
+
+sudo curl -fsSL \
+https://download.docker.com/linux/ubuntu/gpg \
+-o /etc/apt/keyrings/docker.asc
+
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+```
+
+__Bước 4__: Khai báo Docker Repository
+```
+sudo tee /etc/apt/sources.list.d/docker.sources > /dev/null <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+```
+Kiểm tra nội dung: ```cat /etc/apt/sources.list.d/docker.sources```
+![Kết quả sau khi cài đặt](https://i.imageupload.app/eebeafdf3f1a264e8adb.png)
+
+__Bước 5__: Cài đặt Docker Engine
+Trước hết thực hiện kiểm tra: ```dpkg -l | grep -E 'docker|containerd|runc'```
+Nếu máy chưa từng cài Docker thì có thể bỏ qua bước này. Nếu có các gói Docker cũ hoặc gói xung đột từ Ubuntu Repository, thực hiện:
+```
+sudo apt remove -y \
+    docker.io \
+    docker-compose \
+    docker-compose-v2 \
+    docker-doc \
+    docker-buildx \
+    podman-docker \
+    containerd \
+    runc
+```
+Lệnh này không xóa dữ liệu Docker trong ```/var/lib/docker```, nhưng nếu máy đang có Docker cũ thì hãy sao lưu dữ liệu trước khi thay đổi.
+
+__Bước 6__: Cài đặt các thành phần cho Docker
+```
+sudo apt install -y \
+    docker-ce \
+    docker-ce-cli \
+    containerd.io \
+    docker-buildx-plugin \
+    docker-compose-plugin
+```
+Các thành phần được cài đặt:
+| Gói | Chức năng |
 | :--- | :--- |
-| ```root``` | Toàn quyền trên Docker |
-| ``admin01`` | Quản lý toàn bộ container, image, network, volume |
-| ``developer01`` | Tạo, chạy, dừng, xóa container thuộc môi trường riêng |
-| ``editor01`` | 	Không có quyền quản lý Docker |
-| ``viewer01`` | 	Không có quyền quản lý Docker |
-Phương án này sử dụng __Rootless Docker__ cho nhà phát triển. Nó an toàn hơn việc cấp quyền trực tiếp vào Docker socket của hệ thống. Tuy nhiên, Rootless Docker vẫn cần được cấu hình cẩn thận về mạng, lưu trữ và tài nguyên.
+| ```docker-ce``` | Docker Engine |
+| ```docker-ce-cli``` | Công cụ dòng lệnh Docker |
+| ```containerd.io``` | Quản lý vòng đời Container |
+| ```docker-buildx-plugin``` | 	Công cụ build Image |
+| ```docker-compose-plugin``` | Quản lý nhiều Container bằng Compose |
 
-4.1. Bước 1 – Kiểm tra Docker hiện tại
+![Kết quả sau khi cài đặt](https://i.imageupload.app/d850ace7d65ec090a51e.png)
+
+__Bước 7__: Khởi động và cấu hình Docker Service
 ```
-echo "===== DOCKER VERSION ====="
-docker --version
-
-echo "===== DOCKER SERVICE ====="
-systemctl is-active docker
-
-echo "===== DOCKER SECURITY OPTIONS ====="
-docker info --format '{{json .SecurityOptions}}'
-
-echo "===== DOCKER CONTAINERS ====="
-docker ps -a
-
-echo "===== ROOTLESS DOCKER TOOL ====="
-command -v dockerd-rootless-setuptool.sh || echo "Chưa tìm thấy công cụ Rootless Docker"
-
-echo "===== REQUIRED PACKAGES ====="
-dpkg -l uidmap dbus-user-session slirp4netns fuse-overlayfs 2>/dev/null
-
-echo "===== SUBUID ====="
-cat /etc/subuid
-
-echo "===== SUBGID ====="
-cat /etc/subgid
-
-echo "===== USER INFORMATION ====="
-id admin01
-id developer01
-id editor01
-id viewer01
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo systemctl status docker
 ```
-Kết quả nhận được
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/72d7fe12919567d0536f.png)
+![Kết quả sau khi cài đặt](https://i.imageupload.app/9209dcaf1d8bdbca0752.png)
 
-Cài đặt các gói phụ trợ:
+Kiểm tra containerd:
+```
+sudo systemctl status containerd
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/f13dbb65ea2d6bbc45ef.png)
+
+__Bước 8__: Cấu hình Docker daemon
+* Tạo thư mục cấu hình
+```
+sudo mkdir -p /etc/docker
+```
+* Tạo file daemon.json
+```
+sudo nano /etc/docker/daemon.json
+```
+Nhập nội dung:
+```
+{
+    "log-driver": "json-file",
+    "log-opts": {
+        "max-size": "10m",
+        "max-file": "3"
+    },
+    "live-restore": true,
+    "userland-proxy": false
+}
+```
+Giải thích:
+| Cấu hình | Ý nghĩa |
+| :--- | :--- |
+| ```log-driver``` | Sử dụng JSON File để lưu log |
+| ```max-size``` |	Mỗi file log tối đa 10 MB |
+| ```max-file``` |	Giữ tối đa 3 file log |
+| ```live-restore``` | Hạn chế gián đoạn Container khi Docker daemon bị dừng hoặc khởi động lại |
+| ```userland-proxy``` | Tắt userland proxy |
+
+* Kiểm tra cấu hình JSON
+```
+python3 -m json.tool /etc/docker/daemon.json
+```
+* Khởi động lại Docker
+```
+sudo systemctl restart docker
+```
+Kiểm tra:
+```
+sudo systemctl status docker
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/ff81353f294bac05e19f.png)
+
+_Lưu ý_: ```live-restore``` không thay thế việc cấu hình tự khởi động lại cho từng Container. Ta sẽ thiết lập chính sách Restart trong Docker Compose ở các giai đoạn sau.
+
+__Bước 9__: Kiểm tra Docker CLI, Compose và Buildx
+```
+sudo docker --version
+sudo docker compose version
+sudo docker buildx version
+sudo docker info
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/9380807d42b936d368b2.png)
+Kiểm tra Docker bằng Container thực tế (Đây là bước xác nhận Docker có thể tải Image và khởi chạy Container.)
+* Chạy Container thử nghiệm
+```
+sudo docker run hello-world
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/4ec81696c86222055b54.png)
+
+* Kiểm tra danh sách Container
+```
+sudo docker ps -a
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/b55591671fccb0817613.png)
+* Kiểm tra danh sách Image
+```
+sudo docker images
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/619abe957bfc6b4fb546.png)
+* Kiểm tra Docker Network
+```
+sudo docker network ls
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/153b3013167ac459b98f.png)
+* Kiểm tra Docker Volume
+```
+sudo docker volume ls
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/de740df39445e7b33cdd.png)
+
+__Bước 10__: Thiết lập bảo mật ban đầu
+
+(Đây là phần rất quan trọng đối với mô hình nhiều người dùng)
+* Kiểm tra nhóm Docker
+```
+getent group docker
+```
+Nếu kết quả là: ```docker:x:999:``` thì nhóm Docker chưa có thành viên. Nếu có tên tài khoản phía sau, cần kiểm tra và loại bỏ các tài khoản không được phép quản trị Docker.
+* Kiểm tra quyền Docker Socket
+```
+ls -l /var/run/docker.sock
+```
+Thông thường: ```srw-rw---- 1 root docker ... /var/run/docker.sock```
++ Không thay đổi quyền socket thành 666 hoặc 777.
++ Không cấp Docker Socket cho các tài khoản Developer hoặc Viewer.
+* Kiểm tra Docker có mở API TCP hay không
+```
+sudo ss -lntp | grep -E '2375|2376'
+```
+Nếu không có kết quả thì hiện tại không thấy Docker API lắng nghe trên hai cổng TCP thông dụng này. Không cấu hình Docker API không xác thực trên cổng 2375.
+* Kiểm tra Firewall
+```
+sudo ufw status verbose
+```
+### 4.2. Xây dựng hệ thống tài khoản và phân quyền Project
+Mỗi tài khoản sẽ tương ứng với một project khác nhau
+```
+/home/username/projects/
+```
+Mỗi thư mục được bảo vệ bằng quyền Linux ACL.
+
+__Bước 1__:Cài đặt công cụ hỗ trợ phân quyền
 ```
 apt update
 
-apt install -y rootlesskit uidmap slirp4netns fuse-overlayfs
+apt install -y \
+    acl \
+    uidmap \
+    dbus-user-session \
+    slirp4netns \
+    fuse-overlayfs
 ```
-Docker yêu cầu cài Rootless Docker bằng tài khoản không phải root. Vì Docker hệ thống vẫn đang chạy, chúng ta sẽ sử dụng tùy chọn --force khi cài đặt, thay vì tắt Docker hệ thống.
+![Kết quả sau khi thành công](https://i.imageupload.app/d0b31f3d1dfea126cbb4.png)
 
-Trước tiên, tại tài khoản ```root``` chạy câu lệnh:
+Giải thích:
+| Gói | Chức năng |
+| :--- | :--- |
+| ```acl``` | Quản lý quyền ACL |
+| ```uidmap``` | Hỗ trợ ánh xạ UID cho Docker Rootless |
+| ```dbus-user-session``` |	Hỗ trợ môi trường phiên người dùng |
+| ```slirp4netns``` | Hỗ trợ mạng Rootless |
+| ```fuse-overlayfs``` | Hỗ trợ lưu trữ OverlayFS trong Rootless |
+
+Các gói Rootless được cài sẵn để chuẩn bị cho giai đoạn cấu hình Docker độc lập.
+
+Kiểm tra:
 ```
-echo "===== ENABLE LINGER ====="
-loginctl enable-linger developer01
-
-echo "===== USER STATUS ====="
-loginctl show-user developer01 -p Linger -p RuntimePath -p State
-
-echo "===== MACHINECTL ====="
-command -v machinectl || echo "machinectl chưa được cài"
-
-echo "===== DOCKER SYSTEM STATUS ====="
-systemctl is-active docker
+setfacl --version
+getfacl --version
+newuidmap --version
+newgidmap --version
 ```
-Mục đích:
-- enable-linger: cho phép dịch vụ Docker riêng của developer01 tiếp tục hoạt động sau khi người dùng đăng xuất và khởi động cùng hệ thống.
-- machinectl: hỗ trợ mở phiên đăng nhập Linux thực sự cho tài khoản này.
-- Kiểm tra Docker hệ thống vẫn hoạt động.
-
-__Cài đặt công cụ machinectl__
+Kiểm tra thành phần Rootless:
 ```
-apt install -y systemd-container
+command -v newuidmap
+command -v newgidmap
+command -v slirp4netns
+command -v fuse-overlayfs
 ```
-Sau đó kiểm tra:
+Nếu các lệnh trả về đường dẫn thực thi, các công cụ tương ứng đã có trên hệ thống.
+![Kết quả sau khi thành công](https://i.imageupload.app/32c942d5337ef82ea220.png)
+
+__Bước 2__: Tạo tài khoản người dùng
 ```
-echo "===== MACHINECTL ====="
-machinectl --version
-
-echo "===== DEVELOPER USER ====="
-id developer01
-
-echo "===== LINGER ====="
-loginctl show-user developer01 -p Linger
+adduser --disabled-password --gecos "" user01
+adduser --disabled-password --gecos "" user02
+adduser --disabled-password --gecos "" user03
+adduser --disabled-password --gecos "" user04
+adduser --disabled-password --gecos "" user05
+adduser --disabled-password --gecos "" user06
 ```
-Kết quả mong đợi:
-- machinectl hiển thị phiên bản.
-- developer01 vẫn có UID 1005.
-- Linger=yes.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/de30c3e77e079a83b818.png)
-Khi cài xong, chạy:
+Các tài khoản được tạo với thư mục Home riêng.
 ```
-machinectl shell developer01@
+/
+├── home/
+│   ├── user01/
+│   ├── user02/
+│   ├── user03/
+│   ├── user04/
+│   ├── user05/
+│   └── user06/
 ```
-Lệnh này sẽ mở shell đăng nhập thực sự của developer01. Trong shell mới, kiểm tra:
+Không tài khoản nào được cấp quyền sudo.
+
+__Bước 3__: Đặt mật khẩu cho từng tài khoản
 ```
-whoami
-id
-echo "$XDG_RUNTIME_DIR"
-systemctl --user is-active dbus
+passwd user01
+passwd user02
+passwd user03
+passwd user04
+passwd user05
+passwd user06
 ```
-Kết quả cần có:
-- whoami trả về developer01.
-- XDG_RUNTIME_DIR là /run/user/1005.
-- Dịch vụ DBus user session hoạt động.
+Kết quả là sẽ đưa ra yêu cầu nhập và xác nhận mật khẩu riêng cho từng tài khoản. (Không sử dụng chung một mật khẩu cho cả 6 tài khoản)
 
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/df921ce7b924934000de.png)
-
-Tiếp theo đó, quay về quyền ```root```, nhấn tổ hợp ```Ctrl + ]``` ba lần liên tiếp trong vòng một giây để thoát.
-
-Cài gói Rootless Extras:
+__Bước 4__: Kiểm tra tài khoản
 ```
-apt install -y docker-ce-rootless-extras
-apt install docker-ce-rootless-extras
+getent passwd user01
+getent passwd user02
+getent passwd user03
+getent passwd user04
+getent passwd user05
+getent passwd user06
 ```
-Không chạy ```apt autoremove```.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/a2714e7aced66f939600.png)
-
-Sau khi cài đặt, kiểm tra:
+Kiểm tra thư mục Home:
 ```
-echo "===== ROOTLESS SETUP TOOL ====="
-ls -l /usr/bin/dockerd-rootless-setuptool.sh
+ls -ld /home/user*
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/b7d07132731d78040f6d.png)
 
-echo "===== ROOTLESS DAEMON ====="
-ls -l /usr/bin/dockerd-rootless.sh
+Kiểm tra quyền sudo:
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    echo "===== $u ====="
+    groups "$u"
+done
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/4fb3eedce770de82da64.png)
 
-echo "===== ROOTLESSKIT ====="
-rootlesskit --version
+Không được thấy nhóm ```sudo``` hoặc ```docker``` trong danh sách nhóm của các tài khoản này.
 
-echo "===== DOCKER SYSTEM SERVICE ====="
-systemctl is-active docker
+__Bước 5__: Tạo nhóm quản lý riêng cho từng Project
 
-echo "===== DOCKER PACKAGES ====="
-dpkg -l | grep -E 'docker-ce|rootlesskit|containerd'
+Tạo 5 nhóm riêng biệt:
+```
+groupadd project_A
+groupadd project_B
+groupadd project_C
+groupadd project_D
+groupadd project_E
+```
+Sau đó gán từng người vào nhóm tương ứng
+```
+usermod -aG project_A user01
+usermod -aG project_B user02
+usermod -aG project_C user03
+usermod -aG project_D user04
+usermod -aG project_E user05
+```
+Đối với User6 không được thêm vào các nhóm Project này vì tài khoản này sẽ thực hiện cấp quyền ACL riêng.
+
+__Bước 6__: Kiểm tra nhóm
+```
+getent group project_A
+getent group project_B
+getent group project_C
+getent group project_D
+getent group project_E
 ```
 Kết quả mong muốn:
-- Hai file dockerd-rootless-setuptool.sh và dockerd-rootless.sh tồn tại.
-- RootlessKit hoạt động.
-- Docker hệ thống vẫn active.
-- docker-ce vẫn được cài.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/9c4ccbf7c79b542d135c.png)
-
-__Bước tiếp theo – Cài Docker Rootless cho developer01__
-
-_1. Mở lại phiên developer01_
-
-Tại root@PSQ:~#, chạy:
 ```
-machinectl shell developer01@
+project_A:x:1013:user01
+project_B:x:1014:user02
+project_C:x:1015:user03
+project_D:x:1016:user04
+project_E:x:1017:user05
 ```
-_2. Xác nhận tài khoản_
+Kiểm tra riêng từng tài khoản:
 ```
-whoami
-echo "$XDG_RUNTIME_DIR"
+id user01
+id user02
+id user03
+id user04
+id user05
+id user06
 ```
-_3. Tiến hành cài đặt_
+![Kết quả sau khi thành công](https://i.imageupload.app/ca0e105b9759b82e28f0.png)
+
+_Lưu ý_: các tài khoản đã đăng nhập SSH trước đó cần đăng xuất và đăng nhập lại để nhận nhóm bổ sung mới.
+
+__Bước 7__: Tạo cấu trúc thư mục Project trong Home
 ```
-/usr/bin/dockerd-rootless-setuptool.sh install --force
+/home/
+│
+├── user01/
+│   └── projects/
+│       └── project_A/
+│           ├── docker-compose.yml
+│           ├── src/
+│           ├── data/
+│           ├── logs/
+│           └── backups/
+│
+├── user02/
+│   └── projects/
+│       └── project_B/
+│
+├── user03/
+│   └── projects/
+│       └── project_C/
+│
+├── user04/
+│   └── projects/
+│       └── project_D/
+│
+├── user05/
+│   └── projects/
+│       └── project_E/
+│
+└── user06/
+    └── projects/
 ```
-Lệnh này cài Docker daemon riêng cho developer01, không thay thế Docker hệ thống.
-
-Kiểm tra kết quả: Nếu cài đặt thành công, chạy:
+* Tạo thư mục cho 6 người dùng
 ```
-echo "===== ROOTLESS SERVICE ====="
-systemctl --user status docker --no-pager
-
-echo "===== DOCKER CONTEXT ====="
-docker context ls
-
-echo "===== ROOTLESS SOCKET ====="
-ls -l /run/user/1005/docker.sock
-
-echo "===== DOCKER INFO ====="
-docker info --format 'Name={{.Name}} Root={{.DockerRootDir}} Security={{json .SecurityOptions}}'
+mkdir -p /home/user01/projects/project_A/{src,data,logs,backups}
+mkdir -p /home/user02/projects/project_B/{src,data,logs,backups}
+mkdir -p /home/user03/projects/project_C/{src,data,logs,backups}
+mkdir -p /home/user04/projects/project_D/{src,data,logs,backups}
+mkdir -p /home/user05/projects/project_E/{src,data,logs,backups}
+mkdir -p /home/user06/projects
 ```
-__Lưu ý__: Chưa thêm developer01 vào nhóm docker, không dừng Docker hệ thống và không sửa /var/run/docker.sock.
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/2532774d90c8322e238c.png)
-
-Bước tiếp theo, kiểm tra Docker riêng của developer01
-
-Tại tài khoản của developer01, chạy:
+* Phân quyền sở hữu thư mục
 ```
-echo "===== USER ====="
-whoami
-id
+chown -R user01:project_A /home/user01/projects
+chown -R user02:project_B /home/user02/projects
+chown -R user03:project_C /home/user03/projects
+chown -R user04:project_D /home/user04/projects
+chown -R user05:project_E /home/user05/projects
 
-echo "===== DOCKER CONTEXT ====="
-docker context ls
-docker context show
-
-echo "===== DOCKER SOCKET ====="
-ls -l /run/user/1005/docker.sock
-
-echo "===== DOCKER INFO ====="
-docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
-
-echo "===== CONTAINERS ====="
-docker ps -a
-
-echo "===== ROOTLESS SERVICE ====="
-systemctl --user is-active docker
+chown -R user06:user06 /home/user06
 ```
-Kết quả mong đợi:
-- whoami là developer01.
-- Context hiện tại là rootless.
-- Docker socket là /run/user/1005/docker.sock.
-- DockerRootDir nằm trong thư mục riêng của developer01, thường là /home/developer01/.local/share/docker.
-- SecurityOptions có name=rootless.
-- Dịch vụ trả về active.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/930974bbfbc1d9ea452c.png)
-
-2. Kiểm tra Docker hệ thống vẫn hoạt động
-
-Thoát khỏi tài khoản developer: ```exit```
-Tại tài khoản ```root```, chạy:
+* Thiết lập quyền thư mục Home - Để mỗi người không thể xem thư mục Home của người khác:
 ```
-echo "===== SYSTEM DOCKER SERVICE ====="
-systemctl is-active docker
-
-echo "===== SYSTEM DOCKER INFO ====="
-docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
-
-echo "===== SYSTEM CONTAINERS ====="
-docker ps -a
-
-echo "===== DEVELOPER LINGER ====="
-loginctl show-user developer01 -p Linger
+chmod 700 /home/user01
+chmod 700 /home/user02
+chmod 700 /home/user03
+chmod 700 /home/user04
+chmod 700 /home/user05
+chmod 700 /home/user06
 ```
-Docker hệ thống phải tiếp tục hoạt động độc lập; container hello-world cũ vẫn thuộc Docker hệ thống, không xuất hiện trong danh sách container của Docker Rootless nếu hai daemon đã được phân tách đúng.
-
-__Lưu ý__: Chưa chạy lệnh xóa container, volume hoặc thay đổi Docker socket.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/c34564f097ee2cd4f150.png)
-
-Bước tiếp theo: kiểm tra quyền của developer01
-
-Tại root, chạy chương trình:
+* Thiết lập thư mục Project
 ```
-machinectl shell developer01@
+chmod 700 /home/user01/projects
+chmod 700 /home/user02/projects
+chmod 700 /home/user03/projects
+chmod 700 /home/user04/projects
+chmod 700 /home/user05/projects
+chmod 700 /home/user06/projects
 ```
-Sau đó chạy
+![Kết quả sau khi thành công](https://i.imageupload.app/bdf507312f1fa8d2646b.png)
+
+* Thiết lập quyền cho thư mục Project - Project A
 ```
-echo "===== DOCKER CONTEXT ====="
-docker context show
-
-echo "===== DOCKER INFO ====="
-docker info --format 'Name={{.Name}} | Root={{.DockerRootDir}} | Security={{json .SecurityOptions}}'
-
-echo "===== DEVELOPER CONTAINERS ====="
-docker ps -a
-
-echo "===== ROOTLESS SERVICE ====="
-systemctl --user is-active docker
+find /home/user01/projects/project_A -type d -exec chmod 2770 {} \;
 ```
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/9521dafd3854191d38aa.png)
-Kết quả quan trọng cần thấy:
-- Context: rootless.
-- Docker root: /home/developer01/.local/share/docker.
-- Security options có name=rootless.
-- Service: active.
+Tương tự đối với các projec khác.
+![Kết quả sau khi thành công](https://i.imageupload.app/36f287e63883126fbfa1.png)
 
-Sau khi xác nhận, chúng ta sẽ thử tạo một container riêng cho developer01, kiểm tra nó không xuất hiện trong Docker hệ thống, rồi mới hoàn thiện phân quyền admin01, editor01 và viewer01.
+| Giá trị | Ý nghĩa |
+| :--- | :--- |
+| ```2``` | SetGID – tệp/thư mục mới kế thừa Group của thư mục cha |
+| ```7``` | Chủ sở hữu được đọc, ghi, truy cập |
+| ```7``` | Nhóm được đọc, ghi, truy cập |
+| ```0``` | Người khác không có quyền |
+Đây là cách thiết lập quyền cơ bản trước khi áp dụng ACL.
 
-Thử nghiệm tạo container riêng cho developer01
-
-Đang ở tài khoản developer01, chạy:
+__Bước 8__: Tạo file thử nghiệm - Để kiểm thử quyền truy cập
 ```
-echo "===== CREATE DEVELOPER CONTAINER ====="
-docker run -d \
-  --name developer-test \
-  --restart unless-stopped \
-  alpine:3.22 \
-  sleep infinity
+echo "This is Project A" > /home/user01/projects/project_A/README.txt
 
-echo "===== VERIFY DEVELOPER CONTAINER ====="
-docker ps -a
+echo "This is Project B" > /home/user02/projects/project_B/README.txt
+
+echo "This is Project C" > /home/user03/projects/project_C/README.txt
+
+echo "This is Project D" > /home/user04/projects/project_D/README.txt
+
+echo "This is Project E" > /home/user05/projects/project_E/README.txt
 ```
-Kết quả mong đợi: xuất hiện container developer-test với trạng thái Up.
-
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/f94ce95eda7b60395834.png)
-
-3. Kiểm tra container không xuất hiện trong Docker hệ thống
-
-Thoát về root: ```exit```
-
-Chạy:
+Phân quyền file:
 ```
-echo "===== SYSTEM DOCKER CONTAINERS ====="
-docker ps -a
+chown user01:project_A /home/user01/projects/project_A/README.txt
+chown user02:project_B /home/user02/projects/project_B/README.txt
+chown user03:project_C /home/user03/projects/project_C/README.txt
+chown user04:project_D /home/user04/projects/project_D/README.txt
+chown user05:project_E /home/user05/projects/project_E/README.txt
+
+chmod 660 /home/user01/projects/project_A/README.txt
+chmod 660 /home/user02/projects/project_B/README.txt
+chmod 660 /home/user03/projects/project_C/README.txt
+chmod 660 /home/user04/projects/project_D/README.txt
+chmod 660 /home/user05/projects/project_E/README.txt
 ```
-![Kết quả ảnh sau khi kiểm tra](https://i.imageupload.app/a77dc674db70d0f86eae.png)
+![Kết quả sau khi thành công](https://i.imageupload.app/90de8366df7df8123b79.png)
 
-Kết quả mong đợi: Docker hệ thống vẫn chỉ có container zealous_haibt, không có developer-test.
+__Bước 9__: Cấu hình ACL – Phân quyền chi tiết
 
+Ta sẽ cấp quyền cho User06 chỉ đọc Project A và Project B mà không cho phép đọc C, D, E.
 
-
-## 4.Xây dựng hệ thống Multi-user Rootless Docker
-Điểm quan trọng nhất là: mỗi user có một Docker daemon riêng, nhưng không được mặc định cấp quyền truy cập trực tiếp vào Docker socket nếu muốn Root kiểm soát họ được làm gì. Chúng ta sẽ xây dựng một lớp quản lý trung gian do root kiểm soát. Người dùng vẫn thao tác bằng lệnh trong Terminal, nhưng lệnh được kiểm tra quyền trước khi chuyển đến Docker daemon tương ứng.
-
-### 4.1. Cơ chế phân quyền
-Trong cơ chế này sẽ có 4 vai trò. Root có thể gán vai trò riêng cho từng tài khoản trên Docker của tài khoản đó.
-
-| Thao tác | Viewer | Editor | Operator | Admin |
-| :--- | :--- | :--- | :--- | :--- |
-| Xem container, image | ✓ | ✓ | ✓ | ✓ |
-| Xem log | ✓ | ✓ | ✓ | ✓ |
-| Tạo container | - | ✓ | ✓ | ✓ |
-| Sửa cấu hình qua thao tác được cho phép | - | ✓ | ✓ | ✓ |
-| Start / Stop / Restart | - | ✓ | ✓ | ✓ |
-| Pull image | - | ✓ | ✓ | ✓ |
-| Xóa container | - | - | ✓ | ✓ |
-| Xóa image | - | - | ✓ | ✓ |
-| Quản lý volume/network | - | - | ✓ | ✓ |
-| Cấu hình daemon | - | - | - | ✓ |
-
-### 4.2. Cách người dùng thao tác
-Nguyên tắc khi thực hiện:
-1. Không thêm developer01, editor01 hoặc viewer01 vào nhóm docker hệ thống.
-2. Không cho người dùng thông thường truy cập socket của Docker người khác.
-3. Root là tài khoản duy nhất có quyền quản trị toàn bộ các Docker daemon.
-4. Mỗi Docker daemon có thư mục dữ liệu riêng.
-5. Mọi thao tác quản trị thông qua CLI phải được xác thực và ghi nhật ký.
-6. Không sử dụng sudo tùy ý cho các lệnh Docker của người dùng.
-
-
-__Bước 1:__ Kiểm tra máy chủ
-Trước khi thay đổi cấu hình, chúng ta cần kiểm kê tài khoản và Docker hiện tại. Giai đoạn này chỉ đọc thông tin, không thay đổi hệ thống.
+__9.1__ Cho phép User06 đi qua thư mục Home của User01
++ Mặc định /home/user01 có quyền 700, vì vậy User06 không thể truy cập vào bất kỳ thư mục con nào.
++ Ta cấp quyền Execute (--x) trên hai thư mục cha:
 ```
-echo "========== 1. OPERATING SYSTEM =========="
-cat /etc/os-release | grep -E '^(PRETTY_NAME|VERSION_CODENAME)='
+setfacl -m u:user06:--x /home/user01
 
-echo
-echo "========== 2. USER ACCOUNTS =========="
-for u in root admin01 developer01 editor01 viewer01; do
-    echo "----- $u -----"
-    id "$u" 2>&1
-done
+setfacl -m u:user06:--x /home/user01/projects
+```
+Điều này có nghĩa là:
+- User06 có thể đi qua thư mục.
+- User06 không thể liệt kê nội dung thư mục Home.
+- User06 không thể đọc các file riêng tư khác của User01.
 
-echo
-echo "========== 3. USER GROUPS =========="
-getent group admins
-getent group developers
-getent group editors
-getent group viewers
-getent group docker
+__9.2__ Cấp quyền chỉ đọc cho User06 trên Project A
+```
+setfacl -R -m u:user06:r-X \
+/home/user01/projects/project_A
+```
+Giải thích:
+- r: Cho phép đọc.
+- X: Cho phép truy cập thư mục và giữ quyền thực thi trên các file vốn đã có quyền thực thi.
+- Không có w: Không được sửa đổi hoặc xóa.
 
-echo
-echo "========== 4. SUBUID =========="
-cat /etc/subuid
+Tương tự như vậy, cấp quyền chỉ đọc cho User6 trên Project B
+```
+setfacl -m u:user06:--x /home/user02
+setfacl -m u:user06:--x /home/user02/projects
 
-echo
-echo "========== 5. SUBGID =========="
-cat /etc/subgid
+setfacl -R -m u:user06:r-X \
+/home/user02/projects/project_B
+```
+__9.3__: Cấu hình quyền mặc định cho dữ liệu mới - Nếu không thiết lập Default ACL, các file mới tạo có thể không tự động kế thừa quyền đọc của User06.
 
-echo
-echo "========== 6. ROOTLESS DOCKER SERVICES =========="
-for u in admin01 developer01 editor01 viewer01; do
-    uid=$(id -u "$u" 2>/dev/null) || continue
-    echo "----- $u (UID=$uid) -----"
-    loginctl show-user "$u" -p Linger 2>/dev/null
-    if [ -S "/run/user/$uid/docker.sock" ]; then
-        echo "Docker socket: EXISTS"
-    else
-        echo "Docker socket: NOT FOUND"
-    fi
-done
+Đối với project A:
+```
+find /home/user01/projects/project_A -type d \
+-exec setfacl -m d:u:user06:r-x,d:m::rwx {} +
+```
+Đối với projcet B:
+```
+find /home/user02/projects/project_B -type d \
+-exec setfacl -m d:u:user06:r-x,d:m::rwx {} +
+```
+Default ACL giúp những file và thư mục được tạo mới kế thừa quyền phù hợp. Đối với file thông thường, quyền thực thi vẫn bị giới hạn bởi mode tạo file của ứng dụng.
 
-echo
-echo "========== 7. SYSTEM DOCKER =========="
-systemctl is-active docker
-docker context show
-docker ps -a
+__9.4__: Kiểm tra ACL
 
-echo
-echo "========== 8. ROOTLESS DEVELOPER DOCKER =========="
-machinectl shell developer01@ /bin/bash -lc \
-'docker context show; docker info --format "Root={{.DockerRootDir}} Security={{json .SecurityOptions}}"; docker ps -a'
+Project A:
+```
+getfacl /home/user01
+getfacl /home/user01/projects
+getfacl /home/user01/projects/project_A
+getfacl /home/user01/projects/project_A/README.txt
+```
+Project B:
+```
+getfacl /home/user02/projects/project_B
+```
+Kết quả quan trọng cần thấy tại Project A:
+```
+user:user06:r-x
+```
+và trên thư mục cha:
+```
+user:user06:--x
+```
+Tại Project C, D và E không được có ACL cấp quyền cho User06.
 
-echo
-echo "========== 9. DOCKER SOCKET PERMISSION =========="
-ls -l /var/run/docker.sock
+![Kết quả sau khi thành công](https://i.imageupload.app/361f62d81c6bbcf6c79e.png)
+
+Kiểm tra:
+```
+getfacl /home/user03/projects/project_C
+getfacl /home/user04/projects/project_D
+getfacl /home/user05/projects/project_E
 ```
 
+![Kết quả sau khi thành công](https://i.imageupload.app/059c85e45f3e9021c3f5.png)
 
+__Bước 10__: Kiểm tra cấu trúc và quyền sở hữu
 
+__10.1__: Kiểm tra cấu trúc thư mục
+```
+tree -pug /home/user01/projects
+tree -pug /home/user02/projects
+tree -pug /home/user03/projects
+tree -pug /home/user04/projects
+tree -pug /home/user05/projects
+tree -pug /home/user06/projects
+```
+Nếu chưa có tree, thực hiện cài bằng lệnh: ```apt install -y tree```
+![Kết quả sau khi thành công](https://i.imageupload.app/ad7f2fefe8117396fcaf.png)
+
+__10.2__: Kiểm tra quyền thư mục
+```
+ls -ld /home/user*
+```
+Kiểm tra riêng project:
+```
+ls -ld \
+/home/user01/projects/project_A \
+/home/user02/projects/project_B \
+/home/user03/projects/project_C \
+/home/user04/projects/project_D \
+/home/user05/projects/project_E
+```
+Kết quả phải thể hiện đúng chủ sở hữu và nhóm tương ứng.
+
+Ví dụ:
+```
+drwxrws---+ user01 project_A ... project_A
+drwxrws---+ user02 project_B ... project_B
+```
+Dấu + cho biết thư mục có ACL bổ sung.
+
+![Kết quả sau khi thành công](https://i.imageupload.app/8e9d6c82846b15d879ed.png)
+
+__Bước 11__: Kiểm thử phân quyền thực tế - Chúng ta sẽ kiểm tra trực tiếp bằng cách thực thi lệnh dưới danh nghĩa từng tài khoản.
+
+Sử dụng ```runuser``` để mô phỏng người dùng SSH.
+
+__11.1__. Kiểm thử User01
+
+User01 phải đọc được Project A:
+```
+runuser -u user01 -- cat \
+/home/user01/projects/project_A/README.txt
+```
+User01 phải tạo được file:
+```
+runuser -u user01 -- touch \
+/home/user01/projects/project_A/test_user01.txt
+```
+User01 không được đọc Project B:
+```
+runuser -u user01 -- cat \
+/home/user02/projects/project_B/README.txt
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/9fb3b1e3194f084767c9.png)
+
+Kết quả mong muốn:
+- Đọc A: Thành công.
+- Ghi A: Thành công.
+- Đọc B: Permission denied.
+
+__11.2__. Kiểm thử User02
+```
+runuser -u user02 -- cat \
+/home/user02/projects/project_B/README.txt
+
+runuser -u user02 -- touch \
+/home/user02/projects/project_B/test_user02.txt
+```
+Thử truy cập Project A:
+```
+runuser -u user02 -- ls \
+/home/user01/projects/project_A
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/e7afe11329def8ae0ce0.png)
+
+Kết quả mong muốn:
+- Đọc B: Thành công.
+- Ghi B: Thành công.
+- Truy cập A: Permission denied.
+
+__11.3__. Kiểm thử User06
+
+Kiểm tra đọc projetcA
+```
+runuser -u user06 -- cat \
+/home/user01/projects/project_A/README.txt
+```
+Kiểm tra đọc projectB
+```
+runuser -u user06 -- cat \
+/home/user02/projects/project_B/README.txt
+```
+Cả hai đều thành công.
+
+Kiểm tra ghi projcetA:
+```
+runuser -u user06 -- touch \
+/home/user01/projects/project_A/test_user06.txt
+```
+Kiểm tra ghi projectB
+```
+runuser -u user06 -- touch \
+/home/user02/projects/project_B/test_user06.txt
+```
+Kiểm tra truy cập projectC (D và E)
+```
+runuser -u user06 -- ls \
+/home/user03/projects/project_C
+```
+Kết quả đều __phải bị từ chối__.
+![Kết quả sau khi thành công](https://i.imageupload.app/a0c61ca0c26af4820824.png)
+
+__Bước 12__: Kiểm thử Default ACL với file mới
+
+Tạo file mới bằng User01:
+```
+runuser -u user01 -- bash -c \
+'echo "New data created by user01" > /home/user01/projects/project_A/new_data.txt'
+```
+Kiểm tra ACL:
+```
+getfacl /home/user01/projects/project_A/new_data.txt
+```
+Sau đó, User06 đọc file mới:
+```
+runuser -u user06 -- cat \
+/home/user01/projects/project_A/new_data.txt
+```
+Kiểm tra quyền ghi:
+```
+runuser -u user06 -- bash -c \
+'echo "Unauthorized modification" >> /home/user01/projects/project_A/new_data.txt'
+```
+Kết quả mong muốn:
+- User01 tạo file thành công.
+- User06 đọc file thành công.
+- User06 không thể chỉnh sửa file.
+- Lệnh ghi phải bị từ chối.
+![Kết quả sau khi thành công](https://i.imageupload.app/23c245c91bc3f1a96c91.png)
 
 
