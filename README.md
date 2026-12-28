@@ -1220,4 +1220,194 @@ Kết quả mong muốn:
 - Lệnh ghi phải bị từ chối.
 ![Kết quả sau khi thành công](https://i.imageupload.app/23c245c91bc3f1a96c91.png)
 
+### 4.3. Cô lập Docker cho từng tài khoản
+Thay vì là để người dùng SSH vào và tự thực hiện cài Docker Rootless, mục tiêu ở đây là:
+- root chịu trách nhiệm cài đặt, cấu hình và khởi động Docker Rootless cho cả 6 tài khoản.
+- Mỗi tài khoản vẫn có một Docker daemon độc lập, không dùng chung container, image, volume hoặc Docker socket.
+- Người dùng không cần quyền sudo, không cần tham gia nhóm docker, không cần tự cài đặt.
+- Sau khi hoàn tất, người dùng chỉ cần SSH vào và chạy docker, docker compose như bình thường.
+_Lưu ý_: root sẽ điều phối quá trình cài đặt, nhưng tiến trình Docker Rootless vẫn chạy dưới UID của chính người dùng. Không chạy Docker daemon bằng quyền root rồi giả lập sự cô lập bằng tên tài khoản.
+
+__Bước 1__: Cài đặt các gói cần thiết
+```
+apt update
+
+apt install -y \
+    uidmap \
+    docker-ce-rootless-extras \
+    systemd-container \
+    slirp4netns \
+    fuse-overlayfs
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/ee28246fb3f5f3516d46.png)
+
+__Bước 2__: Kiểm tra subordinate UID/GID cho các User - Mỗi user cần tối thiểu 65.536 subordinate UID và 65.536 subordinate GID; các dải không được chồng lấn.
+```
+echo "========== /etc/subuid =========="
+cat /etc/subuid
+
+echo "========== /etc/subgid =========="
+cat /etc/subgid
+
+echo "========== KIEM TRA 6 USER =========="
+
+for u in user01 user02 user03 user04 user05 user06; do
+    echo "---------------- $u ----------------"
+    id "$u"
+
+    echo "SUBUID:"
+    grep "^${u}:" /etc/subuid || echo "CHUA CO SUBUID"
+
+    echo "SUBGID:"
+    grep "^${u}:" /etc/subgid || echo "CHUA CO SUBGID"
+done
+```
+![Kết quả sau khi thành công](https://i.imageupload.app/c9d70a71b0d8d4173483.png)
+
+Nếu thiếu subordinate UID/GID:
+```
+usermod --add-subuids FIRST-LAST username
+usermod --add-subgids FIRST-LAST username
+```
+Ví dụ cú pháp trên có nghĩa là root gán một khoảng UID/GID cho user. FIRST-LAST phải là dải đã được kiểm tra không trùng với bất kỳ dải nào đang có trong /etc/subuid và /etc/subgid.
+
+Sau khi cấp, kiểm tra lại:
+```
+grep '^user01:' /etc/subuid
+grep '^user01:' /etc/subgid
+```
+
+__Bước 3__: Bật linger cho các tài khoản
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    loginctl enable-linger "$u"
+done
+```
+Kiểm tra:
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    echo "========== $u =========="
+    loginctl show-user "$u" -p Linger
+done
+```
+Mỗi tài khoản cần phải có: __```Linger=yes```__
+
+![Kết quả sau khi thành công](https://i.imageupload.app/072c2671fcc524bf9fae.png)
+
+```linger``` giúp systemd user manager tiếp tục hoạt động sau khi user đăng xuất và khởi động các user service khi máy chủ khởi động.
+
+__Bước 4__: Triển khai Docker Rootless cho tất cả các tài khoản
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    echo
+    echo "=========================================="
+    echo "CAU HINH DOCKER ROOTLESS CHO $u"
+    echo "=========================================="
+
+    machinectl shell "$u@" /bin/bash -lc '
+        set -e
+
+        echo "User: $(whoami)"
+        echo "UID: $(id -u)"
+        echo "Runtime: $XDG_RUNTIME_DIR"
+
+        # Nếu chưa có Docker Rootless service thì tiến hành cài đặt
+        if [ ! -f "$HOME/.config/systemd/user/docker.service" ]; then
+            dockerd-rootless-setuptool.sh install --force
+        else
+            echo "Docker Rootless service da ton tai."
+        fi
+
+        # Đảm bảo Docker CLI có context rootless
+        if ! docker context inspect rootless >/dev/null 2>&1; then
+            docker context create rootless \
+                --docker "host=unix://$XDG_RUNTIME_DIR/docker.sock"
+        fi
+
+        # Bật Docker Rootless
+        systemctl --user enable --now docker.service
+
+        # Chọn context rootless
+        docker context use rootless
+
+        # Kiểm tra
+        docker info | grep -E "Context:|Docker Root Dir|rootless"
+
+        echo "ROOTLESS_SETUP_OK"
+    '
+done
+```
+
+Trong đó:
+- machinectl shell "$u@": mở phiên dưới đúng danh tính của user.
+- dockerd-rootless-setuptool.sh install --force: chỉ chạy khi chưa có Docker Rootless service.
+- docker context create: tạo context nếu chưa tồn tại.
+- systemctl --user enable --now docker.service: bật và khởi động daemon riêng.
+- docker context use rootless: bảo đảm Docker CLI dùng đúng daemon của user.
+
+Cách này giữ nguyên cấu hình đã cài thành công của các tài khoản trước đó, đồng thời cài cho những tài khoản còn lại.
+
+__Bước 5__: Kiểm tra trạng thái của từng Docker
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    echo
+    echo "=========================================="
+    echo "KIEM TRA $u"
+    echo "=========================================="
+
+    machinectl shell "$u@" /bin/bash -lc '
+        echo "User:"
+        whoami
+
+        echo "Docker service:"
+        systemctl --user is-active docker.service
+
+        echo "Docker context:"
+        docker context show
+
+        echo "Docker info:"
+        docker info | grep -E "Context:|Docker Root Dir|rootless"
+
+        echo "Docker containers:"
+        docker ps -a
+    '
+done
+```
+
+![Kết quả sau khi thành công](https://i.imageupload.app/0e432e9d1729aeb24518.png)
+
+Kết quả mong muốn:
+| User | Docker service | Context | Docker Root Dir |
+| :--- | :--- | :--- | :--- |
+| ```user01``` | active | rootless | ```/home/user01/.local/share/docker``` |
+| ```user02``` | active | rootless | ```/home/user02/.local/share/docker``` |
+
+Đường dẫn Docker Root Dir là mặc định theo cấu hình Rootless. Socket mỗi người dùng thường nằm tại /run/user/UID/docker.sock.
+
+__Bước 6__: Kiểm tra Docker của các user có thực sự độc lập không
+
+Mở phiên ```user01```:
+```
+machinectl shell user01@
+```
+Trong phiên user01, chạy:
+```
+docker run -d \
+    --name test_user01 \
+    nginx:alpine
+
+docker ps -a
+```
+Container "test_user01" phải xuất hiện.
+
+![Kết quả sau khi thành công](https://i.imageupload.app/d6623b211f864399e483.png)
+
+
+
+
+
+
+
+
+
 
