@@ -1402,8 +1402,16 @@ Container "test_user01" phải xuất hiện.
 
 ![Kết quả sau khi thành công](https://i.imageupload.app/d6623b211f864399e483.png)
 
+__Bước 7__: Kiểm tra Docker socket
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    uid=$(id -u "$u")
 
-
+    echo "========== $u =========="
+    ls -l "/run/user/$uid/docker.sock"
+done
+```
+Mỗi user phải có socket riêng, không phải socket hệ thống ```/var/run/docker.sock```.
 
 
 
