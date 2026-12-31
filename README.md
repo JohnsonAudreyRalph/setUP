@@ -1413,6 +1413,184 @@ done
 ```
 Mỗi user phải có socket riêng, không phải socket hệ thống ```/var/run/docker.sock```.
 
+### 4.4. Tập trung vào môi trường làm việc riêng
+Người dùng sau khi SSH vào thì hiện đang ở vị trí bên ngoài. Ý tưởng đưa ra:
+1. Người dùng SSH vào máy chủ sẽ tự động được đưa đến đúng thư mục dự án.
+2. Mỗi user có một Docker container phát triển riêng.
+3. Mã nguồn nằm trên máy chủ trong thư mục dự án của user, được bind mount vào container.
+4. Python, Node.js, Java, thư viện, framework và các công cụ chạy dự án được cài bên trong container, không cài lẫn vào Ubuntu host.
+5. Container, image, volume và Docker daemon của từng user được tách biệt.
+Ví dụ:
+| Tài khoản | Thư mục khi SSH |Container riêng |
+| :--- | :--- | :--- |
+| ```user01``` | ```/home/user01/projects/project_A``` | ```dev_user01``` |
+| ```user02``` | ```/home/user02/projects/project_B``` | ```dev_user02``` |
+| ```user03``` | ```/home/user03/projects/project_C``` | ```dev_user03``` |
+| ```user04``` | ```/home/user04/projects/project_D``` | ```dev_user04``` |
+| ```user05``` | ```/home/user05/projects/project_E``` | ```dev_user05``` |
+| ```user06``` | ```/home/user06``` | Chưa có container dự án riêng |
+
+Riêng ```user06``` hiện chỉ được thiết kế để đọc Project A và B, không có quyền sở hữu một dự án riêng.
+
+Cấu trúc thư mục đề suất:
+```
+/home/
+├── user01/
+│   └── projects/
+│       └── project_A/
+│           ├── src/
+│           ├── data/
+│           ├── logs/
+│           ├── backups/
+│           ├── Dockerfile
+│           └── compose.yaml
+│
+├── user02/
+│   └── projects/
+│       └── project_B/
+│           ├── src/
+│           ├── data/
+│           ├── logs/
+│           ├── backups/
+│           ├── Dockerfile
+│           └── compose.yaml
+│
+├── user03/
+│   └── projects/
+│       └── project_C/
+│
+├── user04/
+│   └── projects/
+│       └── project_D/
+│
+├── user05/
+│   └── projects/
+│       └── project_E/
+│
+└── user06/
+    └── projects/
+```
+Mỗi dự án sẽ có Dockerfile và Compose riêng. Không dùng chung một container phát triển cho nhiều user.
+
+__Bước 1__: Cấu hình tự động vào đúng thư mục khi SSH
+
+Đăng nhập vào root và tạo một file cấu hình:
+Tạo file:
+```
+nano /root/project_users.conf
+```
+Nội dung:
+```
+user01:project_A
+user02:project_B
+user03:project_C
+user04:project_D
+user05:project_E
+user06:
+user07:project_G
+user08:project_H
+```
+Mỗi dòng trong file sẽ có cấu trúc: __username:project_directory__ (trong đó, nếu để trống project thì user sẽ được chuyển đến thư mục ```~/projects.```)
+
+Tạo script tổng quát:
+```
+nano /root/configure_project_directory.sh
+```
+
+Nội dung của đoạn script trong configure_project_directory.sh:
+```
+
+#!/bin/bash
+
+set -e
+
+CONFIG_FILE="/root/project_users.conf"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    echo "Khong tim thay file cau hinh: $CONFIG_FILE"
+    exit 1
+fi
+
+while IFS=: read -r u project || [[ -n "$u" ]]; do
+
+    [[ -z "$u" || "$u" == \#* ]] && continue
+
+    HOME_DIR=$(getent passwd "$u" | cut -d: -f6)
+
+    if [[ -z "$HOME_DIR" ]]; then
+        echo "Khong tim thay tai khoan: $u"
+        continue
+    fi
+
+    if [[ -n "$project" ]]; then
+        PROJECT_DIR="$HOME_DIR/projects/$project"
+    else
+        PROJECT_DIR="$HOME_DIR/projects"
+    fi
+
+    if [[ ! -d "$PROJECT_DIR" ]]; then
+        echo "Khong tim thay thu muc: $PROJECT_DIR"
+        continue
+    fi
+
+    BASHRC="$HOME_DIR/.bashrc"
+
+    touch "$BASHRC"
+
+    if grep -qF '# BEGIN AUTO_PROJECT_DIRECTORY' "$BASHRC"; then
+        echo "Da co cau hinh: $u"
+        continue
+    fi
+
+    cat >> "$BASHRC" <<EOF
+
+# BEGIN AUTO_PROJECT_DIRECTORY
+if [[ \$- == *i* ]] && [[ -n "\${SSH_CONNECTION:-}" ]] && [[ -d "$PROJECT_DIR" ]]; then
+    cd "$PROJECT_DIR"
+fi
+# END AUTO_PROJECT_DIRECTORY
+EOF
+
+    echo "Da cau hinh: $u -> $PROJECT_DIR"
+
+done < "$CONFIG_FILE"
+```
+
+Phân quyền thực thi:
+```
+chmod 700 /root/configure_project_directory.sh
+```
+
+Chạy script:
+```
+/root/configure_project_directory.sh
+```
+
+Kiểm tra kết quả:
+```
+ls -l /root/configure_project_directory.sh
+```
+
+![Kết quả sau khi thành công](https://i.imageupload.app/3f03b23a314b7b605fe0.png)
+
+_Lưu ý_: Sau này, mỗi lần thêm user thì thêm vào ```project_users.conf``` và chạy lại script:
+```
+/root/configure_project_directory.sh
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
