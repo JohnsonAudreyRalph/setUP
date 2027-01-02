@@ -1578,6 +1578,812 @@ _Lưu ý_: Sau này, mỗi lần thêm user thì thêm vào ```project_users.con
 /root/configure_project_directory.sh
 ```
 
+### 4.5. Giới hạn tài nguyên cho từng tài khoản Docker Rootless
+Tại giai đoạn này, sẽ cấu hình giới hạn tài nguyên để mỗi tài khoản chỉ được sử dụng một lượng CPU, RAM, SWAPS và các tiến trình nhất định.
+| Tài nguyên | Cơ chế dự kiến | Ý nghĩa |
+| :--- | :--- | :--- |
+| CPU | ```CPUQuota``` | Giới hạn tổng năng lực CPU |
+| RAM | ```MemoryMax``` | Giới hạn bộ nhớ tối đa |
+| Swap | ```MemorySwapMax``` | Giới hạn swap |
+| Số tiến trình | ```TasksMax``` | Hạn chế số tiến trình và luồng |
+| Dung lượng ổ đĩa | Filesystem quota | Giới hạn dung lượng mỗi tài khoản |
+| I/O ổ đĩa | Cgroup I/O controls | Giới hạn tốc độ đọc/ghi nếu filesystem và thiết bị hỗ trợ |
+
+__Kiển trúc đề xuất__
+Lớp 1: Root quản trị
+    - Quy định hạn mức tối đa cho từng user.
+    - Thay đổi hạn mức bất cứ lúc nào.
+    - Xem mức sử dụng thực tế.
+    - Tạm khóa hoặc điều chỉnh quyền tự quản lý.
+Lớp 2: Resource Manager
+    - Kiểm tra danh tính tài khoản.
+    - Kiểm tra hạn mức tối đa.
+    - Cho phép người dùng thay đổi tài nguyên của chính mình.
+    - Áp dụng cấu hình vào systemd.
+    - Ghi nhật ký các lần thay đổi.
+Lớp 3: systemd cgroup v2
+    - CPUQuota
+    - MemoryMax
+    - MemorySwapMax
+    - TasksMax
+    - I/O controls
+
+__Bước 1__: Kiểm tra lại thông tin tài nguyên máy
+```
+echo "===== CPU ====="
+nproc
+lscpu | grep -E '^(CPU\(s\)|Thread|Core|Socket|Model name):'
+
+echo
+echo "===== RAM ====="
+free -h
+
+echo
+echo "===== SWAP ====="
+swapon --show
+```
+
+Kiểm tra loại cgroup - Docker Rootless cần cgroup phù hợp để quản lý tài nguyên.
+```
+echo "===== CGROUP TYPE ====="
+stat -fc %T /sys/fs/cgroup
+
+echo
+echo "===== CGROUP MOUNT ====="
+findmnt -T /sys/fs/cgroup
+
+echo
+echo "===== CGROUP CONTROLLERS ====="
+cat /sys/fs/cgroup/cgroup.controllers
+
+echo
+echo "===== CGROUP SUBTREE CONTROL ====="
+cat /sys/fs/cgroup/cgroup.subtree_control
+```
+
+Kiểm tra systemd quản lý tài khoản
+```
+for uid in 1000 1001 1002 1003 1004 1005; do
+    echo
+    echo "========================================"
+    echo "USER UID: $uid"
+    echo "========================================"
+
+    echo "--- User slice ---"
+    systemctl show "user-${uid}.slice" \
+        -p ActiveState \
+        -p ControlGroup \
+        -p CPUAccounting \
+        -p CPUQuotaPerSecUSec \
+        -p MemoryAccounting \
+        -p MemoryMax \
+        -p MemorySwapMax \
+        -p TasksAccounting \
+        -p TasksMax
+
+    echo "--- User manager ---"
+    systemctl show "user@${uid}.service" \
+        -p ActiveState \
+        -p Slice \
+        -p Delegate \
+        -p ControlGroup
+done
+```
+Mục đính chính là:
+- Mỗi tài khoản có user slice riêng hay không.
+- Rootless Docker đang nằm trong cgroup nào.
+- systemd có hỗ trợ quản lý CPU, RAM, Swap và số tiến trình ở cấp user slice không.
+- User manager có được cấp quyền delegate cgroup hay không.
+
+Kiểm tra dung lượng ổ đĩa
+```
+echo "===== FILESYSTEM ====="
+df -hT / /home
+
+echo
+echo "===== BLOCK DEVICES ====="
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+
+echo
+echo "===== HOME DIRECTORY ====="
+du -sh /home/user0*
+```
+Các kết quả này giúp xác định cách giới hạn dung lượng lưu trữ cho từng tài khoản, bao gồm cả dữ liệu Docker Rootless trong thư mục home.
+
+Kiểm tra giới hạn cgroup của từng tài khoản - đọc thông số kernel
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    UID_NUM=$(id -u "$u")
+    CGROUP="/sys/fs/cgroup/user.slice/user-${UID_NUM}.slice"
+
+    echo
+    echo "========== $u =========="
+
+    for f in cpu.max memory.max memory.high memory.current \
+             memory.swap.max memory.swap.current \
+             pids.max pids.current; do
+
+        if [ -f "$CGROUP/$f" ]; then
+            printf "%-22s " "$f:"
+            cat "$CGROUP/$f"
+        fi
+    done
+done
+```
+| Thuộc tính | Ý nghĩa |
+| :--- | :--- |
+| ```cpu.max``` | Hạn mức CPU |
+| ```memory.max``` | RAM tối đa |
+| ```memory.current``` | RAM đang sử dụng |
+| ```memory.swap.max``` | Swap tối đa |
+| ```pids.max``` | Số task tối đa |
+| ```pids.current``` | Số task hiện tại |
+
+Kiểm tra cấu hình user slice
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    UID_NUM=$(id -u "$u")
+
+    echo
+    echo "========== $u =========="
+
+    systemctl cat "user-${UID_NUM}.slice"
+
+    echo
+    systemctl show "user-${UID_NUM}.slice" \
+        -p CPUAccounting \
+        -p MemoryAccounting \
+        -p TasksAccounting \
+        -p ControlGroup
+done
+```
+__Bước 2__: Khởi tạo
+```
+echo "===== OPERATING SYSTEM ====="
+cat /etc/os-release | grep -E 'PRETTY_NAME|VERSION_ID'
+
+echo
+echo "===== PYTHON ====="
+python3 --version
+command -v python3
+
+echo
+echo "===== SYSTEMD ====="
+systemctl --version | head -n 1
+
+echo
+echo "===== RESOURCE MANAGER DIRECTORY ====="
+if [ -e /opt/resource-manager ]; then
+    echo "Directory already exists"
+    ls -la /opt/resource-manager
+else
+    echo "Directory does not exist - ready to create"
+fi
+```
+Tạo cấu trúc thư mục:
+```
+mkdir -p /opt/resource-manager/src/resource_manager
+mkdir -p /opt/resource-manager/scripts
+mkdir -p /opt/resource-manager/systemd
+
+mkdir -p /etc/resource-manager/users
+
+mkdir -p /var/lib/resource-manager
+mkdir -p /var/log/resource-manager
+mkdir -p /run/resource-manager
+```
+Phân quyền cơ bản:
+```
+chown -R root:root /opt/resource-manager
+chown -R root:root /etc/resource-manager
+chown -R root:root /var/lib/resource-manager
+chown -R root:root /var/log/resource-manager
+
+chmod 755 /opt/resource-manager
+chmod 755 /opt/resource-manager/src
+chmod 755 /opt/resource-manager/src/resource_manager
+chmod 755 /opt/resource-manager/scripts
+chmod 755 /opt/resource-manager/systemd
+
+chmod 700 /etc/resource-manager
+chmod 700 /etc/resource-manager/users
+
+chmod 700 /var/lib/resource-manager
+chmod 700 /var/log/resource-manager
+chmod 755 /run/resource-manager
+```
+_Lưu ý_: Không cấp quyền ghi vào thư mục mã nguồn hoặc cấu hình cho các user. Đây là yêu cầu bảo mật quan trọng vì dịch vụ quản trị chạy với quyền root.
+
+__Bước 3__: Khởi tạo các file
+Tạo file: ```/opt/resource-manager/src/resource_manager/__init__.py```
+```
+"""
+Resource Manager
+
+Centralized resource management for Linux users
+running independent Rootless Docker daemons.
+"""
+
+__version__ = "0.1.0"
+```
+
+Tạo file: ```/opt/resource-manager/requirements.txt```
+```
+# Resource Manager uses Python standard library.
+# No external dependencies are required in the initial version.
+```
+
+Tạo file: ```/opt/resource-manager/README.md```
+```
+# Resource Manager
+
+Resource Manager is a Linux resource allocation system
+for multi-user Rootless Docker environments.
+
+## Supported environments
+
+- Ubuntu 24.04 LTS
+- Ubuntu 26.04 LTS
+- Python 3
+- systemd
+- cgroup v2
+
+## Managed resources
+
+- CPU
+- RAM
+- Swap
+- Process and task limits
+- Disk quota
+- Disk I/O (where supported)
+
+## Architecture
+
+- Root administrator manages maximum resource limits.
+- Each user can adjust their own allocated resources.
+- Users cannot modify other users' allocations.
+- systemd and cgroup v2 enforce resource limits.
+
+## Installation paths
+
+- Source: /opt/resource-manager
+- Configuration: /etc/resource-manager
+- State: /var/lib/resource-manager
+- Logs: /var/log/resource-manager
+- Runtime: /run/resource-manager
+```
+
+Tạo file: ```/opt/resource-manager/pyproject.toml```
+```
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "resource-manager"
+version = "0.1.0"
+description = "Multi-user Linux resource management system"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+resource-manager = "resource_manager.cli:main"
+```
+
+__Bước 4__: Thiết lập quyền bảo vệ mã nguồn
+```
+chown -R root:root /opt/resource-manager
+
+find /opt/resource-manager -type d -exec chmod 755 {} \;
+find /opt/resource-manager -type f -exec chmod 644 {} \;
+```
+Kiểm tra:
+```
+echo "===== PROJECT STRUCTURE ====="
+find /opt/resource-manager -maxdepth 4 -printf '%M %u:%g %p\n'
+
+echo
+echo "===== CONFIGURATION PERMISSIONS ====="
+ls -ld /etc/resource-manager
+ls -ld /etc/resource-manager/users
+
+echo
+echo "===== DATA AND LOG PERMISSIONS ====="
+ls -ld /var/lib/resource-manager
+ls -ld /var/log/resource-manager
+```
+
+Cấu trúc dự kiến:
+```
+/opt/resource-manager/
+├── README.md
+├── pyproject.toml
+├── requirements.txt
+├── scripts/
+├── src/
+│   └── resource_manager/
+│       └── __init__.py
+└── systemd/
+```
+
+__Bước 5__: Tạo cấu hình tổng
+
+Tạo file: ```/etc/resource-manager/global.json```
+```
+cat > /etc/resource-manager/global.json <<'EOF'
+{
+    "schema_version": 1,
+    "managed_users": [
+        "user01",
+        "user02",
+        "user03",
+        "user04",
+        "user05",
+        "user06"
+    ],
+    "policy": {
+        "reserved_ram_percent": 20,
+        "allow_user_self_adjustment": true,
+        "enforce_limits": false
+    }
+}
+EOF
+```
+Trong đó:
+- managed_users: danh sách tài khoản Resource Manager quản lý.
+- reserved_ram_percent: tỷ lệ RAM dự phòng cho hệ điều hành và dịch vụ máy chủ.
+- allow_user_self_adjustment: cho phép user tự điều chỉnh trong hạn mức root cấp.
+- enforce_limits: hiện đặt false vì chúng ta chưa kích hoạt systemd limits.
+
+Tạo cấu hình riêng cho từng User
+```
+for u in user01 user02 user03 user04 user05 user06; do
+    cat > "/etc/resource-manager/users/${u}.json" <<EOF
+{
+    "username": "${u}",
+    "enabled": true,
+    "max_limits": {
+        "cpu_cores": 0,
+        "ram_gb": 0,
+        "swap_gb": 0,
+        "tasks": 0,
+        "disk_gb": 0
+    },
+    "current_limits": {
+        "cpu_cores": 0,
+        "ram_gb": 0,
+        "swap_gb": 0,
+        "tasks": 0,
+        "disk_gb": 0
+    }
+}
+EOF
+done
+
+chown -R root:root /etc/resource-manager
+chmod 700 /etc/resource-manager
+chmod 700 /etc/resource-manager/users
+chmod 600 /etc/resource-manager/global.json
+chmod 600 /etc/resource-manager/users/*.json
+```
+
+![Kết quả sau khi thành công](https://i.imageupload.app/b6e822af4c54b3dd98c9.png)
+
+__Bước 6__: Xây dựng chức năng root quản lý hạn mức
+
+Tạo file: ```/opt/resource-manager/src/resource_manager/cli.py```
+```
+import argparse
+import json
+import os
+import pwd
+import sys
+
+from pathlib import Path
+
+
+CONFIG_DIR = Path("/etc/resource-manager")
+GLOBAL_FILE = CONFIG_DIR / "global.json"
+USERS_DIR = CONFIG_DIR / "users"
+
+LIMIT_FIELDS = {
+    "cpu_cores": "cpu_cores",
+    "ram_gb": "ram_gb",
+    "swap_gb": "swap_gb",
+    "tasks": "tasks",
+    "disk_gb": "disk_gb",
+}
+
+
+def load_json(path):
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        raise ValueError(f"Không tìm thấy file: {path}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON không hợp lệ trong {path}: {exc}")
+
+
+def save_json(path, data):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(data, file, indent=4, ensure_ascii=False)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def require_root():
+    if os.geteuid() != 0:
+        raise PermissionError("Lệnh quản trị chỉ được chạy bằng root.")
+
+
+def get_managed_users():
+    config = load_json(GLOBAL_FILE)
+    users = config.get("managed_users", [])
+
+    if not isinstance(users, list) or not users:
+        raise ValueError("managed_users không hợp lệ.")
+
+    return users
+
+
+def get_user_config(username):
+    if username not in get_managed_users():
+        raise ValueError(f"Tài khoản {username} không nằm trong danh sách quản lý.")
+
+    try:
+        pwd.getpwnam(username)
+    except KeyError:
+        raise ValueError(f"Tài khoản Linux không tồn tại: {username}")
+
+    path = USERS_DIR / f"{username}.json"
+
+    if not path.is_file():
+        raise ValueError(f"Chưa có cấu hình cho {username}")
+
+    data = load_json(path)
+
+    if data.get("username") != username:
+        raise ValueError(f"Username trong cấu hình không khớp: {username}")
+
+    return path, data
+
+
+def detect_hardware():
+    cpu_count = os.cpu_count() or 1
+
+    memory_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    ram_gb = memory_bytes / (1024 ** 3)
+
+    swap_bytes = 0
+    with open("/proc/meminfo", "r", encoding="utf-8") as file:
+        for line in file:
+            if line.startswith("SwapTotal:"):
+                swap_bytes = int(line.split()[1]) * 1024
+                break
+
+    swap_gb = swap_bytes / (1024 ** 3)
+
+    return {
+        "cpu_count": cpu_count,
+        "ram_gb": ram_gb,
+        "swap_gb": swap_gb,
+    }
+
+
+def validate_limits(username, new_limits):
+    hardware = detect_hardware()
+    global_config = load_json(GLOBAL_FILE)
+
+    cpu = new_limits["cpu_cores"]
+    ram = new_limits["ram_gb"]
+    swap = new_limits["swap_gb"]
+    tasks = new_limits["tasks"]
+    disk = new_limits["disk_gb"]
+
+    if cpu < 0 or cpu > hardware["cpu_count"]:
+        raise ValueError(
+            f"CPU phải nằm trong khoảng 0 đến {hardware['cpu_count']}."
+        )
+
+    if ram < 0:
+        raise ValueError("RAM không được âm.")
+
+    if swap < 0 or swap > hardware["swap_gb"]:
+        raise ValueError(
+            f"Swap tối đa hiện có trên máy là {hardware['swap_gb']:.2f} GB."
+        )
+
+    if tasks < 0:
+        raise ValueError("Tasks không được âm.")
+
+    if disk < 0:
+        raise ValueError("Disk không được âm.")
+
+    reserve_percent = global_config["policy"].get(
+        "reserved_ram_percent", 20
+    )
+
+    if not 0 <= reserve_percent < 100:
+        raise ValueError("reserved_ram_percent phải từ 0 đến dưới 100.")
+
+    ram_budget = hardware["ram_gb"] * (100 - reserve_percent) / 100
+
+    total_ram = 0
+
+    for user in get_managed_users():
+        if user == username:
+            total_ram += ram
+            continue
+
+        _, config = get_user_config(user)
+        total_ram += config["max_limits"]["ram_gb"]
+
+    if total_ram > ram_budget:
+        raise ValueError(
+            f"Tổng RAM phân bổ {total_ram:.2f} GB vượt ngân sách "
+            f"{ram_budget:.2f} GB. RAM vật lý: {hardware['ram_gb']:.2f} GB."
+        )
+
+
+def command_hardware(_args):
+    require_root()
+    hardware = detect_hardware()
+
+    print("===== HARDWARE CAPACITY =====")
+    print(f"CPU:  {hardware['cpu_count']} cores")
+    print(f"RAM:  {hardware['ram_gb']:.2f} GB")
+    print(f"Swap: {hardware['swap_gb']:.2f} GB")
+
+
+def command_list(_args):
+    require_root()
+
+    print(
+        f"{'USER':<12}"
+        f"{'CPU':>8}"
+        f"{'RAM':>10}"
+        f"{'SWAP':>10}"
+        f"{'TASKS':>10}"
+        f"{'DISK':>10}"
+    )
+
+    print("-" * 60)
+
+    for username in get_managed_users():
+        _, config = get_user_config(username)
+        limits = config["max_limits"]
+
+        print(
+            f"{username:<12}"
+            f"{limits['cpu_cores']:>8}"
+            f"{limits['ram_gb']:>10}"
+            f"{limits['swap_gb']:>10}"
+            f"{limits['tasks']:>10}"
+            f"{limits['disk_gb']:>10}"
+        )
+
+
+def command_show(args):
+    require_root()
+
+    _, config = get_user_config(args.username)
+
+    print(json.dumps(config, indent=4, ensure_ascii=False))
+
+
+def command_set(args):
+    require_root()
+
+    path, config = get_user_config(args.username)
+
+    new_limits = dict(config["max_limits"])
+
+    for field in LIMIT_FIELDS:
+        value = getattr(args, field)
+
+        if value is not None:
+            new_limits[field] = value
+
+    validate_limits(args.username, new_limits)
+
+    current = config["current_limits"]
+
+    for field, maximum in new_limits.items():
+        if current[field] > maximum:
+            raise ValueError(
+                f"Không thể giảm {field} xuống {maximum}: "
+                f"giá trị hiện tại đang là {current[field]}."
+            )
+
+    config["max_limits"] = new_limits
+    save_json(path, config)
+
+    print(f"Đã cập nhật hạn mức tối đa cho {args.username}.")
+    print(json.dumps(new_limits, indent=4, ensure_ascii=False))
+    print("Lưu ý: Đây mới là cập nhật cấu hình, chưa áp dụng vào systemd.")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="resource-manager",
+        description="Linux Resource Manager",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    hardware = subparsers.add_parser("hardware")
+    hardware.set_defaults(func=command_hardware)
+
+    admin = subparsers.add_parser("admin")
+    admin_sub = admin.add_subparsers(dest="admin_command", required=True)
+
+    list_parser = admin_sub.add_parser("list")
+    list_parser.set_defaults(func=command_list)
+
+    show_parser = admin_sub.add_parser("show")
+    show_parser.add_argument("username")
+    show_parser.set_defaults(func=command_show)
+
+    set_parser = admin_sub.add_parser("set")
+    set_parser.add_argument("username")
+
+    set_parser.add_argument("--max-cpu", dest="cpu_cores", type=float)
+    set_parser.add_argument("--max-ram", dest="ram_gb", type=float)
+    set_parser.add_argument("--max-swap", dest="swap_gb", type=float)
+    set_parser.add_argument("--max-tasks", dest="tasks", type=int)
+    set_parser.add_argument("--max-disk", dest="disk_gb", type=int)
+
+    set_parser.set_defaults(func=command_set)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        args.func(args)
+    except (PermissionError, ValueError, OSError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+```
+Tạo file: ```/opt/resource-manager/src/resource_manager/__main__.py```
+```
+from resource_manager.cli import main
+
+if __name__ == "__main__":
+    main()
+```
+Cấp quyền:
+```
+chown -R root:root /opt/resource-manager
+find /opt/resource-manager -type d -exec chmod 755 {} \;
+find /opt/resource-manager -type f -exec chmod 644 {} \;
+
+chmod 600 /etc/resource-manager/global.json
+chmod 600 /etc/resource-manager/users/*.json
+```
+
+__Bước 7__: Kiểm tra chức năng quản trị bằng root
+```
+cd /opt/resource-manager
+
+PYTHONPATH=/opt/resource-manager/src \
+python3 -m resource_manager hardware
+```
+Xem danh sách các tài khoản
+```
+PYTHONPATH=/opt/resource-manager/src \
+python3 -m resource_manager admin list
+```
+Xem chi tiết user01
+```
+PYTHONPATH=/opt/resource-manager/src \
+python3 -m resource_manager admin show user01
+```
+Kiểm tra quyền hạn: - Thử chạy quản trị bằng user01
+```
+machinectl shell user01@ /bin/bash -lc '
+PYTHONPATH=/opt/resource-manager/src \
+python3 -m resource_manager admin list
+'
+```
+
+![Kết quả sau khi thành công](https://i.imageupload.app/f3beb130391e78f81a11.png)
+
+__Bước 8__: Cấu hình tập trung nhiều tài khoản
+
+Tạo file: ```/etc/resource-manager/allocations.json```
+```
+{
+    "schema_version": 1,
+    "users": {
+        "user01": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": 4,
+                "ram_gb": 8,
+                "swap_gb": 0,
+                "tasks": 1024,
+                "disk_gb": 100
+            }
+        },
+        "user02": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": 2,
+                "ram_gb": 4,
+                "swap_gb": 0,
+                "tasks": 512,
+                "disk_gb": 50
+            }
+        },
+        "user03": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": null,
+                "ram_gb": null,
+                "swap_gb": 0,
+                "tasks": null,
+                "disk_gb": null
+            }
+        },
+        "user04": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": null,
+                "ram_gb": null,
+                "swap_gb": 0,
+                "tasks": null,
+                "disk_gb": null
+            }
+        },
+        "user05": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": null,
+                "ram_gb": null,
+                "swap_gb": 0,
+                "tasks": null,
+                "disk_gb": null
+            }
+        },
+        "user06": {
+            "enabled": true,
+            "max_limits": {
+                "cpu_cores": null,
+                "ram_gb": null,
+                "swap_gb": 0,
+                "tasks": null,
+                "disk_gb": null
+            }
+        }
+    }
+}
+```
+Ở đây, null có nghĩa là chưa phân bổ, không có nghĩa là không giới hạn. Resource Manager phải từ chối áp dụng toàn bộ nếu vẫn còn tài khoản chưa được cấu hình đầy đủ.
+
+Các lệnh sau khi hoàn thiện:
+
+
+
+
+
+
+
+
 
 
 
